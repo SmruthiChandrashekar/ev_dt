@@ -1,0 +1,128 @@
+# Digital Twin Simulation for EV Charging Demand Prediction
+**Comprehensive Codebase & Architecture Final Report**
+
+This document serves as the definitive architectural blueprint of the project, mapping the initial research concepts directly to the actual implemented Python and React codebase.
+
+---
+
+## 1. Executive Summary
+
+This project successfully bridges the gap between theoretical Machine Learning and physical grid infrastructure. It is not just an ML pipeline; it is a **closed-loop Digital Twin control system**. 
+
+The architecture seamlessly integrates a stacked Hybrid ML model (LSTM + CatBoost) with a dual-simulation physical layer. It uses **SimPy** to model stochastic human queuing behavior and **ACN-Sim (acnportal)** to model strict electrical grid constraints. The system operates autonomously via a **FastAPI** backend, utilizing a resilient **Supabase** data pipeline, and visualizes real-time metrics and dynamic pricing decisions through a modern **React** dashboard.
+
+---
+
+## 2. Full System Architecture & Data Flow
+
+```mermaid
+graph TD
+    subgraph Data Layer [1. Supabase Database]
+        DB[(energy_data Table)]
+        Fallback[fallback_dataset.csv]
+    end
+
+    subgraph Preprocessing [2. Data Pipeline - preprocess.py]
+        FeatEng[Feature Eng: Lags, Rolling, Cyclical]
+    end
+
+    subgraph ML Engine [3. Predictive Core - predict.py]
+        LSTM[LSTM: Temporal Sequences]
+        CatBoost[CatBoost: Structured Features]
+        Hybrid[Stacked Hybrid Output]
+    end
+
+    subgraph Twin Simulation Layer [4. Physics & Queues - src/]
+        SimPy[simulation.py: Discrete Events, Queues]
+        ACNSim[acn_simulator.py: 80A Grid Physics]
+        Opt[optimization.py: Scoring Engine]
+    end
+
+    subgraph Control Layer [5. Business Logic - engine.py]
+        Pricing[Dynamic Surge Pricing]
+        LoadBal[Smart Load Balancing]
+        Alerts[Overload Alerts]
+    end
+
+    subgraph Application [6. Backend & Frontend]
+        FastAPI[main.py: FastAPI Endpoints]
+        React[React Dashboard: NextSlotCard, PerformanceChart]
+    end
+
+    %% Connections
+    DB --> |Last 50 Records| Preprocessing
+    Fallback -.-> |Auto-fill Missing Slots| DB
+    
+    Preprocessing --> LSTM
+    Preprocessing --> CatBoost
+    LSTM --> Hybrid
+    CatBoost --> Hybrid
+    
+    Hybrid --> |Vehicles = Demand / 7| Twin Simulation Layer
+    
+    SimPy --> |ev_sessions array| ACNSim
+    SimPy --> Opt
+    ACNSim --> Opt
+    
+    Opt --> |best_config & sim_result| Control Layer
+    
+    Control Layer --> FastAPI
+    Opt --> FastAPI
+    Hybrid --> FastAPI
+    
+    FastAPI <--> React
+```
+
+---
+
+## 3. The Data & ML Pipeline (`backend/db.py` & `src/ml/`)
+
+### The Resilient Slot-Filling Mechanism
+One of the strongest engineering decisions in this codebase is the data fallback mechanism in `predict.py` and `db.py`. LSTMs require continuous time-series data. If the backend is turned off for a day, the database misses slots, which would normally crash the model. 
+* **The Solution:** Before predicting, the system checks the last record in Supabase. If slots are missing between the last DB entry and the `current_slot`, it pulls historical averages from `fallback_dataset.csv` and physically inserts them into the DB to "bridge the gap" before running the LSTM.
+
+### The Hybrid Pipeline
+1. `preprocess.py` calculates cyclical encodings (`slot_sin`, `slot_cos`), lag variables, and rolling statistics (3-step and 6-step means).
+2. The last 12 chronological records (48 hours) are scaled and passed into the pre-trained Keras `.h5` LSTM model.
+3. The LSTM's sequential prediction is concatenated with static features (weather, weekends) and passed into the CatBoost `.pkl` model to generate the final `demand_kwh` prediction.
+
+---
+
+## 4. The Digital Twin Simulation Layer (`src/`)
+
+This is the core of the Twin. The ML model predicts total kWh demand, which is converted to discrete vehicles (`vehicles = demand / 7`). This triggers a dual-layer simulation to test if the station will survive the next 4 hours.
+
+### Layer 1: Human Behavior (`simulation.py`)
+Using **SimPy**, the system models the physical lot.
+* It randomly assigns incoming cars to either Fast or Slow chargers (50/50 split).
+* Fast chargers simulate a 3-7 unit charge time; slow chargers take 10-20 units.
+* **Output:** An array of `ev_sessions` containing precise `arrival`, `departure`, and `energy` requests for every car.
+
+### Layer 2: Grid Physics (`acn_simulator.py`)
+The `ev_sessions` are passed into **ACN-Sim**.
+* A real `ChargingNetwork` is instantiated with 5 EVSEs.
+* **The Constraint:** A physical grid constraint is applied: `network.add_constraint(coeffs, 80)`. The total current drawn across all 5 chargers cannot exceed 80 Amps.
+* **Output:** The exact electrical `peak_load` and `load_profile` over the duration of the charge sessions.
+
+### The Optimization Bridge (`optimization.py`)
+A brute-force loop tests configurations ranging from 1 to 4 fast chargers and 1 to 4 slow chargers. For every configuration, it runs both SimPy and ACN-Sim, calculating a combined penalty score:
+`score = avg_wait_time + (peak_load * 0.1)`
+The configuration with the lowest score is selected as the optimal recommendation for the upcoming slot.
+
+---
+
+## 5. Business Logic & Control (`src/recommendation/engine.py`)
+
+The physical simulation outputs drive the business logic:
+* **Dynamic Pricing:** If the Twin predicts station utilization > 80%, it triggers `SURGE` pricing (Base Price * 1.5). If utilization < 30%, it triggers `DISCOUNT` pricing.
+* **Alerts:** If the simulated average wait time exceeds 20 minutes, or load > 90%, it generates critical system alerts to be rendered on the React dashboard.
+
+---
+
+## 6. Critical Review & Future Scaling Roadmap
+
+While the system is architecturally sound and production-ready for a localized environment, scaling it to a multi-city enterprise level requires addressing current codebase simplifications:
+
+1. **Move from Brute Force to RL:** Currently, `optimization.py` uses a nested `for` loop to test 16 static hardware combinations. In reality, physical hardware cannot be swapped out every 4 hours. Future iterations should use Reinforcement Learning (e.g., PPO) to dynamically throttle the kW output of *existing* chargers rather than simulating swapping physical chargers.
+2. **Dynamic ACN Network Sizing:** `acn_simulator.py` currently hardcodes exactly 5 EVSEs and an 80A limit, regardless of what `simulation.py` or `optimization.py` recommends. These parameters need to be dynamically passed into the ACN network constructor.
+3. **OCPP Hardware Integration:** The FastAPI backend is perfectly positioned to push the `generate_control_actions` via WebSockets. The next step is implementing the **OCPP 1.6/2.0** protocol to send actual throttle limits down to physical charging hardware.
